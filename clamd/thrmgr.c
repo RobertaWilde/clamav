@@ -68,7 +68,7 @@ static work_queue_t *work_queue_new(void)
     return work_q;
 }
 
-static int work_queue_add(work_queue_t *work_q, void *data)
+static int work_queue_add(work_queue_t *work_q, void *data, int needs_scan_slot)
 {
     work_item_t *work_item;
 
@@ -82,6 +82,7 @@ static int work_queue_add(work_queue_t *work_q, void *data)
 
     work_item->next = NULL;
     work_item->data = data;
+    work_item->needs_scan_slot = needs_scan_slot;
     gettimeofday(&(work_item->time_queued), NULL);
 
     if (work_q->head == NULL) {
@@ -95,23 +96,20 @@ static int work_queue_add(work_queue_t *work_q, void *data)
     return TRUE;
 }
 
-static void *work_queue_pop(work_queue_t *work_q)
+static work_item_t *work_queue_pop_item(work_queue_t *work_q)
 {
     work_item_t *work_item;
-    void *data;
 
     if (!work_q || !work_q->head) {
         return NULL;
     }
     work_item    = work_q->head;
-    data         = work_item->data;
     work_q->head = work_item->next;
     if (work_q->head == NULL) {
         work_q->tail = NULL;
     }
-    free(work_item);
     work_q->item_count--;
-    return data;
+    return work_item;
 }
 
 static struct threadpool_list {
@@ -364,6 +362,8 @@ static cl_error_t stats_buffer_append_pool(struct stats_buffer *buffer, threadpo
     unsigned thr_idle;
     unsigned thr_max;
     unsigned idle_timeout;
+    unsigned scan_slots_used;
+    unsigned scan_slots_max;
     unsigned queue_items;
     const char *state;
 
@@ -377,6 +377,8 @@ static cl_error_t stats_buffer_append_pool(struct stats_buffer *buffer, threadpo
     thr_idle     = (unsigned)pool->thr_idle;
     thr_max      = (unsigned)pool->thr_max;
     idle_timeout = (unsigned)pool->idle_timeout;
+    scan_slots_used = (unsigned)pool->scan_slots_used;
+    scan_slots_max  = (unsigned)pool->scan_slots_max;
     queue_items  = (unsigned)pool->single_queue->item_count + (unsigned)pool->bulk_queue->item_count;
     gettimeofday(tv_now, NULL);
     stats_snapshot_queue(pool->bulk_queue, tv_now, &bulk_stats);
@@ -408,6 +410,15 @@ static cl_error_t stats_buffer_append_pool(struct stats_buffer *buffer, threadpo
 
     status = stats_buffer_append(buffer, "THREADS: live %u  idle %u max %u idle-timeout %u\n",
                                  thr_alive, thr_idle, thr_max, idle_timeout);
+    if (CL_SUCCESS != status)
+        goto done;
+
+    if (scan_slots_max)
+        status = stats_buffer_append(buffer, "SCANS: active %u max %u\n",
+                                     scan_slots_used, scan_slots_max);
+    else
+        status = stats_buffer_append(buffer, "SCANS: active %u max unlimited\n",
+                                     scan_slots_used);
     if (CL_SUCCESS != status)
         goto done;
 
@@ -627,6 +638,12 @@ void thrmgr_destroy(threadpool_t *threadpool)
             pthread_mutex_unlock(&threadpool->pool_mutex);
             return;
         }
+        /* Wake any workers blocked waiting for a scan slot so they observe
+         * POOL_EXIT and retire instead of stalling shutdown. */
+        if (pthread_cond_broadcast(&(threadpool->scan_slot_cond)) != 0) {
+            pthread_mutex_unlock(&threadpool->pool_mutex);
+            return;
+        }
     }
     while (threadpool->thr_alive > 0) {
         if (pthread_cond_wait(&threadpool->pool_cond, &threadpool->pool_mutex) != 0) {
@@ -643,6 +660,7 @@ void thrmgr_destroy(threadpool_t *threadpool)
 
     pthread_mutex_destroy(&(threadpool->pool_mutex));
     pthread_cond_destroy(&(threadpool->idle_cond));
+    pthread_cond_destroy(&(threadpool->scan_slot_cond));
     pthread_cond_destroy(&(threadpool->queueable_single_cond));
     pthread_cond_destroy(&(threadpool->queueable_bulk_cond));
     pthread_cond_destroy(&(threadpool->pool_cond));
@@ -676,6 +694,9 @@ void thrmgr_wait_for_threads(threadpool_t *threadpool)
             pthread_mutex_unlock(&threadpool->pool_mutex);
             return;
         }
+        /* Workers parked on the scan-slot gate are not waiting on pool_cond,
+         * wake them as well so the pool can actually drain. */
+        pthread_cond_broadcast(&(threadpool->scan_slot_cond));
     }
     while (threadpool->thr_alive > 0) {
         if (pthread_cond_wait(&threadpool->pool_cond, &threadpool->pool_mutex) != 0) {
@@ -726,6 +747,8 @@ threadpool_t *thrmgr_new(int max_threads, int idle_timeout, int max_queue, void 
     threadpool->thr_alive     = 0;
     threadpool->thr_idle      = 0;
     threadpool->thr_multiscan = 0;
+    threadpool->scan_slots_max  = 0;
+    threadpool->scan_slots_used = 0;
     threadpool->idle_timeout  = idle_timeout;
     threadpool->handler       = handler;
     threadpool->tasks         = NULL;
@@ -775,10 +798,23 @@ threadpool_t *thrmgr_new(int max_threads, int idle_timeout, int max_queue, void 
         return NULL;
     }
 
+    if (pthread_cond_init(&(threadpool->scan_slot_cond), NULL) != 0) {
+        pthread_cond_destroy(&(threadpool->idle_cond));
+        pthread_cond_destroy(&(threadpool->queueable_single_cond));
+        pthread_cond_destroy(&(threadpool->queueable_bulk_cond));
+        pthread_cond_destroy(&(threadpool->pool_cond));
+        pthread_mutex_destroy(&(threadpool->pool_mutex));
+        free(threadpool->single_queue);
+        free(threadpool->bulk_queue);
+        free(threadpool);
+        return NULL;
+    }
+
     if (pthread_attr_init(&(threadpool->pool_attr)) != 0) {
         pthread_cond_destroy(&(threadpool->queueable_single_cond));
         pthread_cond_destroy(&(threadpool->queueable_bulk_cond));
         pthread_cond_destroy(&(threadpool->idle_cond));
+        pthread_cond_destroy(&(threadpool->scan_slot_cond));
         pthread_cond_destroy(&(threadpool->pool_cond));
         pthread_mutex_destroy(&(threadpool->pool_mutex));
         free(threadpool->single_queue);
@@ -792,6 +828,7 @@ threadpool_t *thrmgr_new(int max_threads, int idle_timeout, int max_queue, void 
         pthread_cond_destroy(&(threadpool->queueable_bulk_cond));
         pthread_attr_destroy(&(threadpool->pool_attr));
         pthread_cond_destroy(&(threadpool->idle_cond));
+        pthread_cond_destroy(&(threadpool->scan_slot_cond));
         pthread_cond_destroy(&(threadpool->pool_cond));
         pthread_mutex_destroy(&(threadpool->pool_mutex));
         free(threadpool->single_queue);
@@ -956,15 +993,59 @@ static inline int thrmgr_contended(threadpool_t *pool, int bulk)
     return pool->bulk_queue->item_count + pool->single_queue->item_count + pool->thr_alive - pool->thr_idle >= pool->queue_max;
 }
 
+/*
+ * Scan slots bound the amount of per-scan heap (mapped files, recursion
+ * stacks, extracted containers) that can be live at the same time, so that
+ * memory usage has a hard upper bound independent of the configured thread
+ * and queue sizes. A limit of 0 disables the gate and preserves the
+ * historical behavior where every worker may scan concurrently.
+ *
+ * All slot state is protected by pool_mutex, and all waits use condition
+ * variables, so the accounting cannot race between dispatchers and workers.
+ */
+
+/* must be called with pool_mutex held */
+static int thrmgr_scan_slot_available(const threadpool_t *pool)
+{
+    return pool->scan_slots_max <= 0 || pool->scan_slots_used < pool->scan_slots_max;
+}
+
+/* must be called with pool_mutex held */
+static void thrmgr_acquire_scan_slot_locked(threadpool_t *pool)
+{
+    while (!thrmgr_scan_slot_available(pool) && pool->state == POOL_VALID) {
+        logg(LOGG_DEBUG_NV, "THRMGR: scan slot limit (%d) reached, waiting\n",
+             pool->scan_slots_max);
+        pthread_cond_wait(&pool->scan_slot_cond, &pool->pool_mutex);
+    }
+    /*
+     * Always consume a slot when one is available, even during shutdown:
+     * the worker unconditionally releases one after running its job, so an
+     * allocation here must be paired. Skipping the increment on POOL_EXIT
+     * would leak an extra release and corrupt the accounting.
+     */
+    if (thrmgr_scan_slot_available(pool))
+        pool->scan_slots_used++;
+}
+
+/* must be called with pool_mutex held */
+static void thrmgr_release_scan_slot_locked(threadpool_t *pool)
+{
+    if (pool->scan_slots_used > 0) {
+        pool->scan_slots_used--;
+        pthread_cond_signal(&pool->scan_slot_cond);
+    }
+}
+
 /* when both queues have tasks, it will pick 4 items from the single queue,
  * and 1 from the bulk */
 #define SINGLE_BULK_RATIO 4
 #define SINGLE_BULK_SUM (SINGLE_BULK_RATIO + 1)
 
 /* must be called with pool_mutex held */
-static void *thrmgr_pop(threadpool_t *pool)
+static work_item_t *thrmgr_pop(threadpool_t *pool)
 {
-    void *task;
+    work_item_t *task;
     work_queue_t *first, *second;
     int ratio;
 
@@ -978,12 +1059,12 @@ static void *thrmgr_pop(threadpool_t *pool)
         ratio  = SINGLE_BULK_SUM - SINGLE_BULK_RATIO;
     }
 
-    task = work_queue_pop(first);
+    task = work_queue_pop_item(first);
     if (task) {
         if (++first->popped == ratio)
             second->popped = 0;
     } else {
-        task = work_queue_pop(second);
+        task = work_queue_pop_item(second);
         if (task) {
             if (++second->popped == ratio)
                 first->popped = 0;
@@ -1007,6 +1088,7 @@ static void *thrmgr_worker(void *arg)
 {
     threadpool_t *threadpool = (threadpool_t *)arg;
     struct task_desc *desc;
+    work_item_t *job_item;
     void *job_data;
     int retval, must_exit;
     struct timespec timeout;
@@ -1026,7 +1108,7 @@ static void *thrmgr_worker(void *arg)
         timeout.tv_sec  = time(NULL) + threadpool->idle_timeout;
         timeout.tv_nsec = 0;
         threadpool->thr_idle++;
-        while (((job_data = thrmgr_pop(threadpool)) == NULL) && (threadpool->state != POOL_EXIT)) {
+        while (((job_item = thrmgr_pop(threadpool)) == NULL) && (threadpool->state != POOL_EXIT)) {
             /* Sleep, awaiting wakeup */
             pthread_cond_signal(&threadpool->idle_cond);
             retval = pthread_cond_timedwait(&(threadpool->pool_cond),
@@ -1041,18 +1123,48 @@ static void *thrmgr_worker(void *arg)
             must_exit = TRUE;
         }
 
-        if (pthread_mutex_unlock(&(threadpool->pool_mutex)) != 0) {
-            logg(LOGG_ERROR, "Fatal: mutex unlock failed\n");
-            exit(-2);
-        }
-        if (job_data) {
+        if (job_item) {
+            job_data = job_item->data;
+
+            if (job_item->needs_scan_slot) {
+                /* Block until the process-wide concurrent-scan memory
+                 * budget has room. The wait stays inside the pool lock so
+                 * slot accounting and queue bookkeeping share one critical
+                 * section; releasing workers signal this same condition while
+                 * holding the lock, so progress cannot be lost. */
+                thrmgr_acquire_scan_slot_locked(threadpool);
+            }
+
+            if (pthread_mutex_unlock(&(threadpool->pool_mutex)) != 0) {
+                logg(LOGG_ERROR, "Fatal: mutex unlock failed\n");
+                exit(-2);
+            }
+
             threadpool->handler(job_data);
+
+            if (job_item->needs_scan_slot) {
+                if (pthread_mutex_lock(&(threadpool->pool_mutex)) != 0) {
+                    logg(LOGG_ERROR, "Fatal: mutex lock failed\n");
+                    exit(-2);
+                }
+                thrmgr_release_scan_slot_locked(threadpool);
+                if (pthread_mutex_unlock(&(threadpool->pool_mutex)) != 0) {
+                    logg(LOGG_ERROR, "Fatal: mutex unlock failed\n");
+                    exit(-2);
+                }
+            }
+
+            free(job_item);
         } else if (must_exit) {
             /* A dispatcher can add work after the timed wait releases the
              * pool mutex but before this worker retires. Make the final
              * decision while holding both locks in the same order used by
              * STATS so dispatch either observes this worker alive or starts
              * a replacement after it has retired. */
+            if (pthread_mutex_unlock(&(threadpool->pool_mutex)) != 0) {
+                logg(LOGG_ERROR, "Fatal: mutex unlock failed\n");
+                exit(-2);
+            }
             if (pthread_mutex_lock(&pools_lock) != 0) {
                 logg(LOGG_ERROR, "Fatal: pools mutex lock failed\n");
                 exit(-2);
@@ -1098,7 +1210,7 @@ static void *thrmgr_worker(void *arg)
     }
 }
 
-static int thrmgr_dispatch_internal(threadpool_t *threadpool, void *user_data, int bulk)
+static int thrmgr_dispatch_internal(threadpool_t *threadpool, void *user_data, int bulk, int needs_scan_slot)
 {
     int ret = TRUE;
     pthread_t thr_id;
@@ -1137,7 +1249,7 @@ static int thrmgr_dispatch_internal(threadpool_t *threadpool, void *user_data, i
             logg(LOGG_DEBUG_NV, "THRMGR: contended, woken\n");
         }
 
-        if (!work_queue_add(queue, user_data)) {
+        if (!work_queue_add(queue, user_data, needs_scan_slot)) {
             ret = FALSE;
             break;
         }
@@ -1153,7 +1265,11 @@ static int thrmgr_dispatch_internal(threadpool_t *threadpool, void *user_data, i
                 threadpool->thr_alive++;
             }
         }
-        pthread_cond_signal(&(threadpool->pool_cond));
+        /* Broadcast so every idle worker wakes to compete for the new work
+         * item. A single signal only reaches one worker; when that worker is
+         * blocked on the scan-slot gate, later queue items would otherwise
+         * sit unprocessed despite other workers being idle. */
+        pthread_cond_broadcast(&(threadpool->pool_cond));
 
     } while (0);
 
@@ -1166,7 +1282,7 @@ static int thrmgr_dispatch_internal(threadpool_t *threadpool, void *user_data, i
 
 int thrmgr_dispatch(threadpool_t *threadpool, void *user_data)
 {
-    return thrmgr_dispatch_internal(threadpool, user_data, 0);
+    return thrmgr_dispatch_internal(threadpool, user_data, 0, 0);
 }
 
 int thrmgr_group_dispatch(threadpool_t *threadpool, jobgroup_t *group, void *user_data, int bulk)
@@ -1178,13 +1294,105 @@ int thrmgr_group_dispatch(threadpool_t *threadpool, jobgroup_t *group, void *use
         logg(LOGG_DEBUG_NV, "THRMGR: active jobs for %p: %d\n", group, group->jobs);
         pthread_mutex_unlock(&group->mutex);
     }
-    if (!(ret = thrmgr_dispatch_internal(threadpool, user_data, bulk)) && group) {
+    if (!(ret = thrmgr_dispatch_internal(threadpool, user_data, bulk, 0)) && group) {
         pthread_mutex_lock(&group->mutex);
         group->jobs--;
         logg(LOGG_DEBUG_NV, "THRMGR: active jobs for %p: %d\n", group, group->jobs);
         pthread_mutex_unlock(&group->mutex);
     }
     return ret;
+}
+
+int thrmgr_scan_dispatch(threadpool_t *threadpool, jobgroup_t *group, void *user_data, int bulk)
+{
+    int ret;
+    if (group) {
+        pthread_mutex_lock(&group->mutex);
+        group->jobs++;
+        logg(LOGG_DEBUG_NV, "THRMGR: active jobs for %p: %d\n", group, group->jobs);
+        pthread_mutex_unlock(&group->mutex);
+    }
+    if (!(ret = thrmgr_dispatch_internal(threadpool, user_data, bulk, 1)) && group) {
+        pthread_mutex_lock(&group->mutex);
+        group->jobs--;
+        logg(LOGG_DEBUG_NV, "THRMGR: active jobs for %p: %d\n", group, group->jobs);
+        pthread_mutex_unlock(&group->mutex);
+    }
+    return ret;
+}
+
+int thrmgr_acquire_scan_slot(threadpool_t *threadpool)
+{
+    if (!threadpool)
+        return FALSE;
+
+    if (pthread_mutex_lock(&threadpool->pool_mutex) != 0) {
+        logg(LOGG_ERROR, "Mutex lock failed\n");
+        return FALSE;
+    }
+    thrmgr_acquire_scan_slot_locked(threadpool);
+    if (pthread_mutex_unlock(&threadpool->pool_mutex) != 0) {
+        logg(LOGG_ERROR, "Mutex unlock failed\n");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+void thrmgr_release_scan_slot(threadpool_t *threadpool)
+{
+    if (!threadpool)
+        return;
+
+    if (pthread_mutex_lock(&threadpool->pool_mutex) != 0) {
+        logg(LOGG_ERROR, "Mutex lock failed\n");
+        return;
+    }
+    thrmgr_release_scan_slot_locked(threadpool);
+    if (pthread_mutex_unlock(&threadpool->pool_mutex) != 0) {
+        logg(LOGG_ERROR, "Mutex unlock failed\n");
+    }
+}
+
+int thrmgr_scan_slots_used(threadpool_t *threadpool)
+{
+    int used;
+
+    if (!threadpool)
+        return 0;
+
+    pthread_mutex_lock(&threadpool->pool_mutex);
+    used = threadpool->scan_slots_used;
+    pthread_mutex_unlock(&threadpool->pool_mutex);
+    return used;
+}
+
+int thrmgr_scan_slots_max(threadpool_t *threadpool)
+{
+    int max;
+
+    if (!threadpool)
+        return 0;
+
+    pthread_mutex_lock(&threadpool->pool_mutex);
+    max = threadpool->scan_slots_max;
+    pthread_mutex_unlock(&threadpool->pool_mutex);
+    return max;
+}
+
+void thrmgr_set_scan_slot_limit(threadpool_t *threadpool, int max_scans)
+{
+    if (!threadpool)
+        return;
+
+    if (max_scans < 0)
+        max_scans = 0;
+
+    pthread_mutex_lock(&threadpool->pool_mutex);
+    threadpool->scan_slots_max = max_scans;
+    /* A larger limit (or disabling the gate) may admit waiters immediately. */
+    if (thrmgr_scan_slot_available(threadpool))
+        pthread_cond_broadcast(&threadpool->scan_slot_cond);
+    pthread_mutex_unlock(&threadpool->pool_mutex);
 }
 
 /* returns

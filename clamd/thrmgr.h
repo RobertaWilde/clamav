@@ -33,6 +33,7 @@ typedef struct work_item_tag {
     struct work_item_tag *next;
     void *data;
     struct timeval time_queued;
+    int needs_scan_slot;
 } work_item_t;
 
 typedef struct work_queue_tag {
@@ -66,6 +67,7 @@ typedef struct threadpool_tag {
     pthread_cond_t idle_cond;
     pthread_cond_t queueable_single_cond;
     pthread_cond_t queueable_bulk_cond;
+    pthread_cond_t scan_slot_cond;
 
     pool_state_t state;
     int thr_max;
@@ -73,6 +75,8 @@ typedef struct threadpool_tag {
     int thr_alive;
     int thr_idle;
     int thr_multiscan;
+    int scan_slots_max;
+    int scan_slots_used;
     int idle_timeout;
     struct task_desc *tasks;
 
@@ -99,10 +103,16 @@ enum thrmgr_exit {
 };
 
 threadpool_t *thrmgr_new(int max_threads, int idle_timeout, int max_queue, void (*handler)(void *));
+void thrmgr_set_scan_slot_limit(threadpool_t *threadpool, int max_scans);
 void thrmgr_destroy(threadpool_t *threadpool);
 void thrmgr_wait_for_threads(threadpool_t *threadpool);
 int thrmgr_dispatch(threadpool_t *threadpool, void *user_data);
 int thrmgr_group_dispatch(threadpool_t *threadpool, jobgroup_t *group, void *user_data, int bulk);
+int thrmgr_scan_dispatch(threadpool_t *threadpool, jobgroup_t *group, void *user_data, int bulk);
+int thrmgr_acquire_scan_slot(threadpool_t *threadpool);
+void thrmgr_release_scan_slot(threadpool_t *threadpool);
+int thrmgr_scan_slots_used(threadpool_t *threadpool);
+int thrmgr_scan_slots_max(threadpool_t *threadpool);
 void thrmgr_group_waitforall(jobgroup_t *group, unsigned *ok, unsigned *error, unsigned *total);
 int thrmgr_group_finished(jobgroup_t *group, enum thrmgr_exit exitc);
 int thrmgr_group_need_terminate(jobgroup_t *group);

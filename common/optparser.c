@@ -341,6 +341,14 @@ const struct clam_option __clam_options[] = {
 
     {"MaxThreads", NULL, 0, CLOPT_TYPE_NUMBER, MATCH_NUMBER, 10, NULL, 0, OPT_CLAMD | OPT_MILTER, "Maximum number of threads running at the same time.", "20"},
 
+    {"MaxConcurrentScans", NULL, 0, CLOPT_TYPE_NUMBER, MATCH_NUMBER, 10, NULL, 0, OPT_CLAMD, "Maximum number of scans that may run at the same time. Each active scan\n"
+     "can allocate up to MaxScanSize (default 400MB) of working memory for mapped\n"
+     "and extracted data, so bounding this number also bounds the daemon's peak\n"
+     "memory and prevents the OOM killer from terminating clamd under load.\n"
+     "Additional scan requests wait in the queue instead of failing, so no scan\n"
+     "jobs are dropped. Values above MaxThreads are clamped; a value of 0 means\n"
+     "the limit is disabled and every worker thread may scan concurrently.", "10"},
+
     {"ReadTimeout", NULL, 0, CLOPT_TYPE_NUMBER, MATCH_NUMBER, 120, NULL, 0, OPT_CLAMD, "This option specifies the time (in seconds) after which clamd should\ntimeout if a client doesn't provide any data.", "120"},
 
     {"CommandReadTimeout", NULL, 0, CLOPT_TYPE_NUMBER, MATCH_NUMBER, 30, NULL, 0, OPT_CLAMD, "This option specifies the time (in seconds) after which clamd should\ntimeout if a client doesn't provide any initial command after connecting.", "30"},

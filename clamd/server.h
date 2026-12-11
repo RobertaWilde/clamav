@@ -23,6 +23,7 @@
 #ifndef __SERVER_H
 #define __SERVER_H
 
+#include <signal.h>
 #include <time.h>
 #include <pthread.h>
 
@@ -51,6 +52,12 @@ void sighandler_th(int sig);
 void sigsegv(int sig);
 
 extern pthread_mutex_t exit_mutex, reload_mutex;
-extern int progexit, reload;
+/*
+ * These flags are written from signal handlers, so they use the async-signal
+ * safe volatile sig_atomic_t type instead of plain int. This makes the
+ * handler-to-thread communication free of data races under ThreadSanitizer.
+ */
+extern volatile sig_atomic_t progexit, reload;
+extern volatile sig_atomic_t sighup;
 
 #endif

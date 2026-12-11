@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid80398",
+  "B": "/home/dev/feedback/uid80398",
+  "sha": "7963eb609080e5ed31f963a36dcc090f925861fc",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "Cisco-Talos",
+    "repo": "clamav",
+    "sha": "7963eb609080e5ed31f963a36dcc090f925861fc"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "clamav",
+    "cloneUrl": "https://github.com/RobertaWilde/clamav.git"
+  },
+  "at": "2026-12-11T00:42:22.260Z"
+}

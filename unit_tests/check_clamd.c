@@ -1476,6 +1476,223 @@ START_TEST(test_stats_while_queue_is_changing)
 }
 END_TEST
 
+struct scan_slot_test_state {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    unsigned concurrent;
+    unsigned max_concurrent;
+    unsigned entered;
+    unsigned completed;
+    unsigned block;
+};
+
+static void scan_slot_test_handler(void *data)
+{
+    struct scan_slot_test_state *state = data;
+
+    pthread_mutex_lock(&state->mutex);
+    state->concurrent++;
+    state->entered++;
+    if (state->concurrent > state->max_concurrent)
+        state->max_concurrent = state->concurrent;
+    pthread_cond_broadcast(&state->cond);
+
+    while (state->block)
+        pthread_cond_wait(&state->cond, &state->mutex);
+
+    pthread_mutex_unlock(&state->mutex);
+    stats_test_sleep_millisecond();
+    pthread_mutex_lock(&state->mutex);
+
+    state->concurrent--;
+    state->completed++;
+    pthread_cond_broadcast(&state->cond);
+    pthread_mutex_unlock(&state->mutex);
+}
+
+static void scan_slot_test_wait(struct scan_slot_test_state *state, unsigned *counter, unsigned target)
+{
+    pthread_mutex_lock(&state->mutex);
+    while (*counter < target)
+        pthread_cond_wait(&state->cond, &state->mutex);
+    pthread_mutex_unlock(&state->mutex);
+}
+
+static void scan_slot_test_wait_idle(threadpool_t *threadpool)
+{
+    unsigned tries;
+    for (tries = 0; tries < 1000 && thrmgr_scan_slots_used(threadpool) != 0; tries++)
+        stats_test_sleep_millisecond();
+}
+
+START_TEST(test_scan_slots_bound_concurrency)
+{
+    enum {
+        SCAN_SLOT_LIMIT   = 3,
+        SCAN_SLOT_JOBS    = 30,
+        SCAN_SLOT_THREADS = 8
+    };
+    struct scan_slot_test_state state;
+    threadpool_t *threadpool;
+    unsigned i;
+
+    memset(&state, 0, sizeof(state));
+    ck_assert_int_eq(pthread_mutex_init(&state.mutex, NULL), 0);
+    ck_assert_int_eq(pthread_cond_init(&state.cond, NULL), 0);
+
+    threadpool = thrmgr_new(SCAN_SLOT_THREADS, 30, SCAN_SLOT_JOBS * 2,
+                            scan_slot_test_handler);
+    ck_assert_ptr_nonnull(threadpool);
+
+    /* Default: gate disabled, every worker may scan. */
+    ck_assert_int_eq(thrmgr_scan_slots_max(threadpool), 0);
+
+    thrmgr_set_scan_slot_limit(threadpool, SCAN_SLOT_LIMIT);
+    ck_assert_int_eq(thrmgr_scan_slots_max(threadpool), SCAN_SLOT_LIMIT);
+
+    for (i = 0; i < SCAN_SLOT_JOBS; i++)
+        ck_assert_int_ne(thrmgr_scan_dispatch(threadpool, NULL, &state, 0), 0);
+
+    scan_slot_test_wait(&state, &state.completed, SCAN_SLOT_JOBS);
+    scan_slot_test_wait_idle(threadpool);
+
+    ck_assert_int_eq(state.entered, SCAN_SLOT_JOBS);
+    ck_assert_int_eq(state.completed, SCAN_SLOT_JOBS);
+    ck_assert_msg(state.max_concurrent <= SCAN_SLOT_LIMIT,
+                  "Peak concurrent scans %u exceeded the slot limit %d",
+                  state.max_concurrent, SCAN_SLOT_LIMIT);
+    ck_assert_int_eq(thrmgr_scan_slots_used(threadpool), 0);
+
+    thrmgr_destroy(threadpool);
+    pthread_cond_destroy(&state.cond);
+    pthread_mutex_destroy(&state.mutex);
+}
+END_TEST
+
+START_TEST(test_non_scan_jobs_bypass_scan_slots)
+{
+    enum {
+        BYPASS_THREADS = 8,
+        BYPASS_QUEUE   = 32
+    };
+    struct scan_slot_test_state blocked, free_jobs;
+    threadpool_t *threadpool;
+    unsigned i;
+
+    memset(&blocked, 0, sizeof(blocked));
+    memset(&free_jobs, 0, sizeof(free_jobs));
+    ck_assert_int_eq(pthread_mutex_init(&blocked.mutex, NULL), 0);
+    ck_assert_int_eq(pthread_cond_init(&blocked.cond, NULL), 0);
+    ck_assert_int_eq(pthread_mutex_init(&free_jobs.mutex, NULL), 0);
+    ck_assert_int_eq(pthread_cond_init(&free_jobs.cond, NULL), 0);
+    blocked.block = 1;
+
+    threadpool = thrmgr_new(BYPASS_THREADS, 30, BYPASS_QUEUE, scan_slot_test_handler);
+    ck_assert_ptr_nonnull(threadpool);
+    thrmgr_set_scan_slot_limit(threadpool, 1);
+
+    /* Hold the only scan slot. */
+    ck_assert_int_ne(thrmgr_scan_dispatch(threadpool, NULL, &blocked, 0), 0);
+    scan_slot_test_wait(&blocked, &blocked.entered, 1);
+
+    /* Further scan jobs queue behind the slot gate. */
+    for (i = 0; i < 4; i++)
+        ck_assert_int_ne(thrmgr_scan_dispatch(threadpool, NULL, &blocked, 0), 0);
+    usleep(50000);
+    pthread_mutex_lock(&blocked.mutex);
+    ck_assert_int_eq(blocked.entered, 1);
+    pthread_mutex_unlock(&blocked.mutex);
+
+    /* Non-scan dispatches ignore the gate and keep running. */
+    for (i = 0; i < 6; i++)
+        ck_assert_int_ne(thrmgr_dispatch(threadpool, &free_jobs), 0);
+    scan_slot_test_wait(&free_jobs, &free_jobs.completed, 6);
+    ck_assert_int_eq(free_jobs.entered, 6);
+    ck_assert_int_eq(thrmgr_scan_slots_used(threadpool), 1);
+
+    /* Release the gate; queued scans drain without losing any job. */
+    pthread_mutex_lock(&blocked.mutex);
+    blocked.block = 0;
+    pthread_cond_broadcast(&blocked.cond);
+    pthread_mutex_unlock(&blocked.mutex);
+    scan_slot_test_wait(&blocked, &blocked.completed, 5);
+    scan_slot_test_wait_idle(threadpool);
+    ck_assert_int_eq(blocked.entered, 5);
+    ck_assert_int_eq(thrmgr_scan_slots_used(threadpool), 0);
+
+    thrmgr_destroy(threadpool);
+    pthread_cond_destroy(&free_jobs.cond);
+    pthread_mutex_destroy(&free_jobs.mutex);
+    pthread_cond_destroy(&blocked.cond);
+    pthread_mutex_destroy(&blocked.mutex);
+}
+END_TEST
+
+START_TEST(test_manual_scan_slot_accounting)
+{
+    threadpool_t *threadpool = thrmgr_new(4, 30, 16, scan_slot_test_handler);
+    ck_assert_ptr_nonnull(threadpool);
+
+    thrmgr_set_scan_slot_limit(threadpool, 2);
+    ck_assert_int_ne(thrmgr_acquire_scan_slot(threadpool), 0);
+    ck_assert_int_eq(thrmgr_scan_slots_used(threadpool), 1);
+    ck_assert_int_ne(thrmgr_acquire_scan_slot(threadpool), 0);
+    ck_assert_int_eq(thrmgr_scan_slots_used(threadpool), 2);
+    thrmgr_release_scan_slot(threadpool);
+    ck_assert_int_eq(thrmgr_scan_slots_used(threadpool), 1);
+    thrmgr_release_scan_slot(threadpool);
+    ck_assert_int_eq(thrmgr_scan_slots_used(threadpool), 0);
+
+    /* A limit of zero disables the gate: acquisitions never block. */
+    thrmgr_set_scan_slot_limit(threadpool, 0);
+    ck_assert_int_eq(thrmgr_scan_slots_max(threadpool), 0);
+    ck_assert_int_ne(thrmgr_acquire_scan_slot(threadpool), 0);
+    ck_assert_int_ne(thrmgr_acquire_scan_slot(threadpool), 0);
+    ck_assert_int_ne(thrmgr_acquire_scan_slot(threadpool), 0);
+    ck_assert_int_eq(thrmgr_scan_slots_used(threadpool), 3);
+    thrmgr_release_scan_slot(threadpool);
+    thrmgr_release_scan_slot(threadpool);
+    thrmgr_release_scan_slot(threadpool);
+    ck_assert_int_eq(thrmgr_scan_slots_used(threadpool), 0);
+
+    thrmgr_destroy(threadpool);
+}
+END_TEST
+
+START_TEST(test_destroy_unblocks_scan_slot_waiters)
+{
+    enum {
+        DESTROY_LIMIT   = 1,
+        DESTROY_THREADS = 4,
+        DESTROY_QUEUE   = 16
+    };
+    struct scan_slot_test_state state;
+    threadpool_t *threadpool;
+
+    memset(&state, 0, sizeof(state));
+    ck_assert_int_eq(pthread_mutex_init(&state.mutex, NULL), 0);
+    ck_assert_int_eq(pthread_cond_init(&state.cond, NULL), 0);
+
+    threadpool = thrmgr_new(DESTROY_THREADS, 60, DESTROY_QUEUE,
+                            scan_slot_test_handler);
+    ck_assert_ptr_nonnull(threadpool);
+    thrmgr_set_scan_slot_limit(threadpool, DESTROY_LIMIT);
+
+    /* One job runs, the rest park on the scan-slot gate. */
+    ck_assert_int_ne(thrmgr_scan_dispatch(threadpool, NULL, &state, 0), 0);
+    ck_assert_int_ne(thrmgr_scan_dispatch(threadpool, NULL, &state, 0), 0);
+    ck_assert_int_ne(thrmgr_scan_dispatch(threadpool, NULL, &state, 0), 0);
+
+    scan_slot_test_wait(&state, &state.entered, 1);
+    usleep(50000);
+
+    /* Must wake the gated workers and return rather than hang. */
+    thrmgr_destroy(threadpool);
+    pthread_cond_destroy(&state.cond);
+    pthread_mutex_destroy(&state.mutex);
+}
+END_TEST
+
 static Suite *test_clamd_suite(void)
 {
     Suite *s = suite_create("clamd");
@@ -1516,6 +1733,10 @@ static Suite *test_clamd_suite(void)
     tcase_add_test(tc_thrmgr, test_stats_write_does_not_hold_pool_lock);
     tcase_add_test(tc_thrmgr, test_stats_does_not_strand_work_during_worker_retirement);
     tcase_add_test(tc_thrmgr, test_stats_while_queue_is_changing);
+    tcase_add_test(tc_thrmgr, test_scan_slots_bound_concurrency);
+    tcase_add_test(tc_thrmgr, test_non_scan_jobs_bypass_scan_slots);
+    tcase_add_test(tc_thrmgr, test_manual_scan_slot_accounting);
+    tcase_add_test(tc_thrmgr, test_destroy_unblocks_scan_slot_waiters);
 
     return s;
 }

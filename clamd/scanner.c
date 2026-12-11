@@ -67,7 +67,7 @@
 dev_t procdev; /* /proc device */
 #endif
 
-extern int progexit;
+extern volatile sig_atomic_t progexit;
 extern time_t reloaded_time;
 extern pthread_mutex_t reload_mutex;
 
@@ -260,7 +260,7 @@ cl_error_t scan_callback(STATBUF *sb, char *filename, const char *msg, enum cli_
                 pthread_mutex_lock(&reload_mutex);
                 client_conn->engine_timestamp = reloaded_time;
                 pthread_mutex_unlock(&reload_mutex);
-                if (!thrmgr_group_dispatch(scandata->thr_pool, scandata->group, client_conn, 1)) {
+                if (!thrmgr_scan_dispatch(scandata->thr_pool, scandata->group, client_conn, 1)) {
                     logg(LOGG_ERROR, "thread dispatch failed\n");
                     cl_engine_free(scandata->engine);
                     free(client_conn->filename);

@@ -82,12 +82,12 @@ struct reload_th_t {
  * Global variables
  */
 
-int progexit                 = 0;
+volatile sig_atomic_t progexit = 0;
 pthread_mutex_t exit_mutex   = PTHREAD_MUTEX_INITIALIZER;
-int reload                   = 0;
+volatile sig_atomic_t reload   = 0;
 time_t reloaded_time         = 0;
 pthread_mutex_t reload_mutex = PTHREAD_MUTEX_INITIALIZER;
-int sighup                   = 0;
+volatile sig_atomic_t sighup   = 0;
 
 static pthread_mutex_t reload_stage_mutex = PTHREAD_MUTEX_INITIALIZER;
 static reload_stage_t reload_stage        = RELOAD_STAGE__IDLE; /* protected by reload_stage_mutex */
@@ -1567,6 +1567,29 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
     if ((thr_pool = thrmgr_new(max_threads, idletimeout, max_queue, scanner_thread)) == NULL) {
         logg(LOGG_ERROR, "thrmgr_new failed\n");
         exit(-1);
+    }
+
+    /*
+     * Bound the number of scans that may execute simultaneously. Memory used
+     * by a scan (file mappings, recursion stack, extracted containers) scales
+     * with the number of active scans, not with queued connections, so a hard
+     * cap here gives peak memory a deterministic upper bound while queued
+     * requests continue to wait rather than being rejected.
+     */
+    {
+        int max_concurrent_scans = optget(opts, "MaxConcurrentScans")->numarg;
+        if (max_concurrent_scans < 0) {
+            logg(LOGG_WARNING, "MaxConcurrentScans cannot be negative, disabling the scan concurrency limit.\n");
+            max_concurrent_scans = 0;
+        } else if (max_concurrent_scans > max_threads) {
+            logg(LOGG_WARNING, "MaxConcurrentScans (%d) cannot exceed MaxThreads (%d), lowering to: %d\n",
+                 max_concurrent_scans, max_threads, max_threads);
+            max_concurrent_scans = max_threads;
+        }
+        thrmgr_set_scan_slot_limit(thr_pool, max_concurrent_scans);
+        if (max_concurrent_scans)
+            logg(LOGG_INFO, "Concurrent scan limit set to: %d (MaxThreads: %d)\n",
+                 max_concurrent_scans, max_threads);
     }
 
     if (pthread_create(&accept_th, NULL, acceptloop_th, &acceptdata)) {

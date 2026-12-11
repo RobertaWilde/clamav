@@ -470,7 +470,7 @@ static int dispatch_command(client_conn_t *conn, enum commands cmd, const char *
     }
     if (!dup_conn->group)
         bulk = 0;
-    if (!ret && !thrmgr_group_dispatch(dup_conn->thrpool, dup_conn->group, dup_conn, bulk)) {
+    if (!ret && !thrmgr_scan_dispatch(dup_conn->thrpool, dup_conn->group, dup_conn, bulk)) {
         logg(LOGG_ERROR, "thread dispatch failed\n");
         ret = -2;
     }

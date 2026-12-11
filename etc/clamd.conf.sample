@@ -189,6 +189,15 @@ Example
 # Default: 10
 #MaxThreads 20
 
+# Maximum number of scans running at the same time. Each active scan can
+# allocate up to MaxScanSize (default 400MB) of working memory for mapped and
+# extracted data, so this setting also bounds the daemon's peak memory and
+# prevents the OOM killer from terminating clamd under high concurrency.
+# Scan requests above the limit wait in the queue instead of failing, so no
+# jobs are dropped. Values above MaxThreads are clamped; 0 disables the limit.
+# Default: 10
+#MaxConcurrentScans 10
+
 # Waiting for data from a client socket will timeout after this time (seconds).
 # Default: 120
 #ReadTimeout 300

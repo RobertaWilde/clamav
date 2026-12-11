@@ -213,6 +213,17 @@ Maximum number of threads running at the same time.
 .br
 Default: 10
 .TP
+\fBMaxConcurrentScans NUMBER\fR
+Maximum number of scans that may run at the same time. Each active scan can
+allocate up to MaxScanSize of working memory for mapped and extracted data, so
+bounding this number also bounds the daemon's peak memory and prevents the OOM
+killer from terminating clamd under load. Additional scan requests wait in the
+queue instead of failing, so no scan jobs are dropped. Values above MaxThreads
+are clamped; a value of 0 disables the limit and lets every worker thread scan
+concurrently.
+.br
+Default: 10
+.TP
 \fBReadTimeout NUMBER\fR
 This option specifies the time (in seconds) after which clamd should
 timeout if a client doesn't provide any data.
